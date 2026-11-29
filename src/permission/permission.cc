@@ -11,6 +11,7 @@
 #include "permission/env_permission.h"
 #include "permission/fs_permission.h"
 #include "permission/permission_base.h"
+#include "simdutf.h"
 #include "v8-fast-api-calls.h"
 #include "v8-template.h"
 #include "v8.h"
@@ -169,62 +170,54 @@ static void Has(const FunctionCallbackInfo<Value>& args) {
   return args.GetReturnValue().Set(env->permission()->is_granted(env, scope));
 }
 
-// Shared implementation of the fast paths below. An empty `resource_arg`
-// checks the scope only.
-static bool FastHasImpl(Local<Value> scope_arg,
-                        Local<Value> resource_arg,
-                        // NOLINTNEXTLINE(runtime/references) This is V8 api.
-                        FastApiCallbackOptions& options) {
+// Must not convert strings either; -1 makes JavaScript call Has().
+static void HasFastFallback(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(-1);
+}
+
+// Must not allocate: a GC here can lazily deoptimize the caller, which V8
+// does not support. Denials return -1 so Has() publishes them.
+static int32_t FastHasImpl(const v8::FastOneByteString& scope_arg,
+                           const v8::FastOneByteString* resource_arg,
+                           // NOLINTNEXTLINE(runtime/references) This is V8 api.
+                           FastApiCallbackOptions& options) {
   TRACK_V8_FAST_API_CALL("permission.has");
-  auto isolate = options.isolate;
-  v8::HandleScope handle_scope(isolate);
-  auto context = isolate->GetCurrentContext();
-
-  Environment* env = Environment::GetCurrent(context);
-
-  Local<String> str;
-  if (!scope_arg->ToString(context).ToLocal(&str)) {
-    return false;
-  }
-  Utf8Value utf8_scope(isolate, str);
-  PermissionScope scope =
-      Permission::StringToPermission(utf8_scope.ToStringView());
+  PermissionScope scope = Permission::StringToPermission(
+      std::string_view(scope_arg.data, scope_arg.length));
   if (scope == PermissionScope::kPermissionsRoot) {
-    return false;
+    return 0;
   }
 
-  // The JS wrapper always calls FastHasResource() with 2 arguments, passing
-  // undefined when no resource was given, so this path (unlike Has()) has to
-  // check for that explicitly and fall back to the scope-only check.
-  if (resource_arg.IsEmpty() || resource_arg->IsUndefined()) {
-    return env->permission()->is_granted(env, scope);
+  std::string_view resource;
+  if (resource_arg != nullptr) {
+    if (resource_arg->length == 0) {
+      return 0;
+    }
+    // Latin-1 is only UTF-8 compatible for ASCII.
+    if (!simdutf::validate_ascii(resource_arg->data, resource_arg->length)) {
+      return -1;
+    }
+    resource = std::string_view(resource_arg->data, resource_arg->length);
   }
 
-  // BufferValue is constructed directly from resource_arg (not from a
-  // pre-converted String) so that a Buffer/TypedArray's raw bytes are
-  // copied as-is instead of going through a lossy UTF-8 string conversion.
-  BufferValue resource(isolate, resource_arg);
-  if (resource.length() == 0) {
-    return false;
-  }
-
-  return env->permission()->is_granted(env, scope, resource.ToStringView());
+  Environment* env = Environment::GetCurrent(options.isolate);
+  return env->permission()->is_granted_quiet(env, scope, resource) ? 1 : -1;
 }
 
-static bool FastHas(Local<Value> receiver,
-                    Local<Value> scope_arg,
-                    // NOLINTNEXTLINE(runtime/references) This is V8 api.
-                    FastApiCallbackOptions& options) {
-  return FastHasImpl(scope_arg, Local<Value>(), options);
+static int32_t FastHas(Local<Value> receiver,
+                       const v8::FastOneByteString& scope_arg,
+                       // NOLINTNEXTLINE(runtime/references) This is V8 api.
+                       FastApiCallbackOptions& options) {
+  return FastHasImpl(scope_arg, nullptr, options);
 }
 
-static bool FastHasResource(
+static int32_t FastHasResource(
     Local<Value> receiver,
-    Local<Value> scope_arg,
-    Local<Value> resource_arg,
+    const v8::FastOneByteString& scope_arg,
+    const v8::FastOneByteString& resource_arg,
     // NOLINTNEXTLINE(runtime/references) This is V8 api.
     FastApiCallbackOptions& options) {
-  return FastHasImpl(scope_arg, resource_arg, options);
+  return FastHasImpl(scope_arg, &resource_arg, options);
 }
 
 static CFunction fast_has_methods_[] = {CFunction::Make(FastHas),
@@ -451,8 +444,9 @@ void Initialize(Local<Object> target,
                 Local<Value> unused,
                 Local<Context> context,
                 void* priv) {
+  SetMethodNoSideEffect(context, target, "has", Has);
   SetFastMethodNoSideEffect(
-      context, target, "has", Has, {fast_has_methods_, 2});
+      context, target, "hasFast", HasFastFallback, {fast_has_methods_, 2});
   SetMethod(context, target, "drop", Drop);
   SetMethod(
       context, target, "takeRemovedEnvVarWarning", TakeRemovedEnvVarWarning);
@@ -462,6 +456,7 @@ void Initialize(Local<Object> target,
 
 void RegisterExternalReferences(ExternalReferenceRegistry* registry) {
   registry->Register(Has);
+  registry->Register(HasFastFallback);
   for (const CFunction& method : fast_has_methods_) {
     registry->Register(method);
   }
