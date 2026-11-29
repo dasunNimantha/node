@@ -8,6 +8,7 @@
 #include "node_buffer.h"
 #include "node_context_data.h"
 #include "node_contextify.h"
+#include "node_diagnostics_channel.h"
 #include "node_dotenv.h"
 #include "node_errors.h"
 #include "node_file_utils.h"
@@ -15,7 +16,6 @@
 #include "node_options-inl.h"
 #include "node_process-inl.h"
 #include "node_profiling.h"
-#include "node_shadow_realm.h"
 #include "node_snapshotable.h"
 #include "node_v8_platform-inl.h"
 #include "node_worker.h"
@@ -52,18 +52,30 @@ using v8::BackingStore;
 using v8::BackingStoreInitializationMode;
 using v8::Boolean;
 using v8::Context;
+using v8::CppHeapPointerTag;
+using v8::CpuProfile;
+using v8::CpuProfiler;
+using v8::CpuProfilingMode;
+using v8::CpuProfilingOptions;
+using v8::CpuProfilingResult;
+using v8::CpuProfilingStatus;
 using v8::EmbedderGraph;
 using v8::EscapableHandleScope;
 using v8::ExternalMemoryAccounter;
 using v8::Function;
+using v8::GCCallbackFlags;
+using v8::GCType;
 using v8::Global;
 using v8::HandleScope;
 using v8::HeapProfiler;
 using v8::HeapSpaceStatistics;
+using v8::HeapStatistics;
 using v8::Integer;
 using v8::Isolate;
+using v8::Just;
 using v8::JustVoid;
 using v8::Local;
+using v8::LocalVector;
 using v8::Maybe;
 using v8::MaybeLocal;
 using v8::NewStringType;
@@ -72,6 +84,7 @@ using v8::Number;
 using v8::Object;
 using v8::ObjectTemplate;
 using v8::Private;
+using v8::ProfilerId;
 using v8::Promise;
 using v8::PromiseHookType;
 using v8::Script;
@@ -102,7 +115,7 @@ void AsyncHooks::ResetPromiseHooks(Local<Function> init,
 }
 
 Local<Array> AsyncHooks::GetPromiseHooks(Isolate* isolate) const {
-  v8::LocalVector<Value> values(isolate, js_promise_hooks_.size());
+  LocalVector<Value> values(isolate, js_promise_hooks_.size());
   for (size_t i = 0; i < js_promise_hooks_.size(); ++i) {
     if (js_promise_hooks_[i].IsEmpty()) {
       values[i] = Undefined(isolate);
@@ -171,12 +184,25 @@ void AsyncHooks::push_async_context(
   }
 }
 
+void AsyncHooks::CheckLazyClose(double async_id, uint32_t depth) {
+  if (fields_[kCheck] > 0 && (async_id_fields_[kExecutionAsyncId] != async_id ||
+                              fields_[kStackLength] != depth)) [[unlikely]] {
+    FailWithCorruptedAsyncStack(async_id);
+  }
+}
+
 // Remember to keep this code aligned with popAsyncContext() in JS.
 bool AsyncHooks::pop_async_context(double async_id) {
   // In case of an exception then this may have already been reset, if the
   // stack was multiple MakeCallback()'s deep.
-  if (fields_[kStackLength] == 0) [[unlikely]]
+  if (fields_[kStackLength] == 0) [[unlikely]] {
+    // A scope that skipped the stack still has its id checked.
+    if (fields_[kLazyScopes] > 0 && fields_[kCheck] > 0 &&
+        async_id_fields_[kExecutionAsyncId] != async_id) {
+      FailWithCorruptedAsyncStack(async_id);
+    }
     return false;
+  }
 
   // Ask for the async_id to be restored as a check that the stack
   // hasn't been corrupted.
@@ -205,7 +231,6 @@ bool AsyncHooks::pop_async_context(double async_id) {
     } else {
       native_execution_async_resources_.resize(offset);
     }
-    native_execution_async_resources_.shrink_to_fit();
   }
 
   if (js_execution_async_resources()->Length() > offset) [[unlikely]] {
@@ -235,6 +260,8 @@ void AsyncHooks::clear_async_id_stack() {
   async_id_fields_[kExecutionAsyncId] = 0;
   async_id_fields_[kTriggerAsyncId] = 0;
   fields_[kStackLength] = 0;
+  lazy_top_ = nullptr;
+  fields_[kLazyScopes] = 0;
 }
 
 void AsyncHooks::InstallPromiseHooks(Local<Context> ctx) {
@@ -275,14 +302,6 @@ void Environment::UntrackContext(Local<Context> context) {
       break;
     }
   }
-}
-
-void Environment::TrackShadowRealm(shadow_realm::ShadowRealm* realm) {
-  shadow_realms_.insert(realm);
-}
-
-void Environment::UntrackShadowRealm(shadow_realm::ShadowRealm* realm) {
-  shadow_realms_.erase(realm);
 }
 
 AsyncHooks::DefaultTriggerAsyncIdScope::DefaultTriggerAsyncIdScope(
@@ -507,7 +526,7 @@ void IsolateData::CreateProperties() {
   // One byte because our strings are ASCII and we can safely skip V8's UTF-8
   // decoding step.
 
-  v8::Isolate::Scope isolate_scope(isolate_);
+  Isolate::Scope isolate_scope(isolate_);
   HandleScope handle_scope(isolate_);
 
 #define V(PropertyName, StringValue)                                           \
@@ -667,9 +686,8 @@ IsolateData::~IsolateData() {
 // Deprecated API, embedders should use v8::Object::Wrap() directly instead.
 void SetCppgcReference(Isolate* isolate,
                        Local<Object> object,
-                       v8::Object::Wrappable* wrappable) {
-  v8::Object::Wrap<v8::CppHeapPointerTag::kDefaultTag>(
-      isolate, object, wrappable);
+                       Object::Wrappable* wrappable) {
+  Object::Wrap<CppHeapPointerTag::kDefaultTag>(isolate, object, wrappable);
 }
 
 void IsolateData::MemoryInfo(MemoryTracker* tracker) const {
@@ -725,17 +743,17 @@ void TrackingTraceStateObserver::UpdateTraceCategoryState() {
   USE(cb->Call(env_->context(), Undefined(isolate), arraysize(args), args));
 }
 
-void Environment::AssignToContext(Local<v8::Context> context,
+void Environment::AssignToContext(Local<Context> context,
                                   Realm* realm,
                                   const ContextInfo& info) {
-  context->SetAlignedPointerInEmbedderData(ContextEmbedderIndex::kEnvironment,
-                                           this,
-                                           EmbedderDataTag::kPerContextData);
-  context->SetAlignedPointerInEmbedderData(
+  context->SetAlignedPointerInEmbedderDataV2(ContextEmbedderIndex::kEnvironment,
+                                             this,
+                                             EmbedderDataTag::kPerContextData);
+  context->SetAlignedPointerInEmbedderDataV2(
       ContextEmbedderIndex::kRealm, realm, EmbedderDataTag::kPerContextData);
 
   // ContextifyContexts will update this to a pointer to the native object.
-  context->SetAlignedPointerInEmbedderData(
+  context->SetAlignedPointerInEmbedderDataV2(
       ContextEmbedderIndex::kContextifyContext,
       nullptr,
       EmbedderDataTag::kPerContextData);
@@ -751,15 +769,17 @@ void Environment::AssignToContext(Local<v8::Context> context,
   TrackContext(context);
 }
 
-void Environment::UnassignFromContext(Local<v8::Context> context) {
+void Environment::UnassignFromContext(Local<Context> context) {
   if (!context.IsEmpty()) {
-    context->SetAlignedPointerInEmbedderData(ContextEmbedderIndex::kEnvironment,
-                                             nullptr,
-                                             EmbedderDataTag::kPerContextData);
-    context->SetAlignedPointerInEmbedderData(ContextEmbedderIndex::kRealm,
-                                             nullptr,
-                                             EmbedderDataTag::kPerContextData);
-    context->SetAlignedPointerInEmbedderData(
+    context->SetAlignedPointerInEmbedderDataV2(
+        ContextEmbedderIndex::kEnvironment,
+        nullptr,
+        EmbedderDataTag::kPerContextData);
+    context->SetAlignedPointerInEmbedderDataV2(
+        ContextEmbedderIndex::kRealm,
+        nullptr,
+        EmbedderDataTag::kPerContextData);
+    context->SetAlignedPointerInEmbedderDataV2(
         ContextEmbedderIndex::kContextifyContext,
         nullptr,
         EmbedderDataTag::kPerContextData);
@@ -1277,8 +1297,6 @@ Environment::~Environment() {
   inspector_agent_.reset();
 #endif
 
-  // Sub-realms should have been cleared with Environment's cleanup.
-  DCHECK_EQ(shadow_realms_.size(), 0);
   principal_realm_.reset();
 
   if (trace_state_observer_) {
@@ -1318,6 +1336,30 @@ Environment::~Environment() {
     cpu_profiler_ = nullptr;
   }
   isolate_data_->RemoveEnvironment();
+}
+
+void Environment::InitializeThreadPoolWorkChannels() {
+  if (isolate_data()->is_building_snapshot()) return;
+
+  auto* binding =
+      principal_realm()->GetBindingData<diagnostics_channel::BindingData>();
+  CHECK_NOT_NULL(binding);
+  for (size_t i = 0; i < threadpool_work_channels_.size(); i++) {
+    ThreadPoolWorkChannel* entry = &threadpool_work_channels_[i];
+    if (entry->channel.get() != nullptr) continue;
+
+    std::string name = "uv.threadpool.work.";
+    name += kThreadPoolWorkNames[i];
+    BaseObjectPtr<diagnostics_channel::Channel> channel =
+        diagnostics_channel::Channel::Get(this, name);
+    if (!channel) continue;
+
+    binding->SetChannelStatusCallback(
+        channel->index(), [entry](bool active) { entry->active = active; });
+    entry->channel =
+        BaseObjectWeakPtr<diagnostics_channel::Channel>(channel.get());
+    entry->active = channel->HasSubscribers();
+  }
 }
 
 void Environment::InitializeLibuv() {
@@ -1399,10 +1441,20 @@ CompileCacheEnableResult Environment::EnableCompileCache(
     const std::string& key_root) {
   CompileCacheEnableResult result;
   std::string disable_env;
+  const char* disabled_reason = nullptr;
   if (credentials::SafeGetenv(
           "NODE_DISABLE_COMPILE_CACHE", &disable_env, this)) {
+    disabled_reason = "Disabled by NODE_DISABLE_COMPILE_CACHE";
+#if HAVE_INSPECTOR
+  } else if (coverage_connection() != nullptr) {
+    // V8 cannot collect block coverage for functions deserialized from the
+    // cache.
+    disabled_reason = "Disabled because V8 coverage is being collected";
+#endif  // HAVE_INSPECTOR
+  }
+  if (disabled_reason != nullptr) {
     result.status = CompileCacheEnableStatus::DISABLED;
-    result.message = "Disabled by NODE_DISABLE_COMPILE_CACHE";
+    result.message = disabled_reason;
     Debug(this,
           DebugCategory::COMPILE_CACHE,
           "[compile cache] %s.\n",
@@ -1543,7 +1595,7 @@ MaybeLocal<Value> Environment::RunSnapshotSerializeCallback() const {
   if (!snapshot_serialize_callback().IsEmpty()) {
     Context::Scope context_scope(context());
     return handle_scope.EscapeMaybe(snapshot_serialize_callback()->Call(
-        context(), v8::Undefined(isolate()), 0, nullptr));
+        context(), Undefined(isolate()), 0, nullptr));
   }
   return handle_scope.Escape(Undefined(isolate()));
 }
@@ -1553,7 +1605,7 @@ MaybeLocal<Value> Environment::RunSnapshotDeserializeMain() const {
   if (!snapshot_deserialize_main().IsEmpty()) {
     Context::Scope context_scope(context());
     return handle_scope.EscapeMaybe(snapshot_deserialize_main()->Call(
-        context(), v8::Undefined(isolate()), 0, nullptr));
+        context(), Undefined(isolate()), 0, nullptr));
   }
   return handle_scope.Escape(Undefined(isolate()));
 }
@@ -1609,23 +1661,23 @@ Maybe<bool> Environment::CheckUnsettledTopLevelAwait() const {
   if (!ctx->Global()
            ->GetPrivate(ctx, entry_point_promise_private_symbol())
            .ToLocal(&entry_point_promise)) {
-    return v8::Nothing<bool>();
+    return Nothing<bool>();
   }
   if (!entry_point_promise->IsPromise()) {
-    return v8::Just(true);
+    return Just(true);
   }
   if (entry_point_promise.As<Promise>()->State() !=
       Promise::PromiseState::kPending) {
-    return v8::Just(true);
+    return Just(true);
   }
 
   if (!ctx->Global()
            ->GetPrivate(ctx, entry_point_module_private_symbol())
            .ToLocal(&value)) {
-    return v8::Nothing<bool>();
+    return Nothing<bool>();
   }
   if (!value->IsObject()) {
-    return v8::Just(true);
+    return Just(true);
   }
   Local<Object> object = value.As<Object>();
   CHECK(BaseObject::IsBaseObject(isolate_data_, object));
@@ -2360,8 +2412,9 @@ void Environment::AddPointerCompressionHeapWarningCallback() {
   pointer_compression_heap_warning_callback_added_ = true;
   // Only full GCs: the heap that survives a mark-compact is the closest
   // approximation of the live heap, and young-generation GCs are frequent.
-  isolate_->AddGCEpilogueCallback(
-      PointerCompressionHeapWarningCallback, this, v8::kGCTypeMarkSweepCompact);
+  isolate_->AddGCEpilogueCallback(PointerCompressionHeapWarningCallback,
+                                  this,
+                                  GCType::kGCTypeMarkSweepCompact);
 }
 
 void Environment::RemovePointerCompressionHeapWarningCallback() {
@@ -2371,12 +2424,14 @@ void Environment::RemovePointerCompressionHeapWarningCallback() {
                                      this);
 }
 
-void Environment::PointerCompressionHeapWarningCallback(
-    Isolate* isolate, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+void Environment::PointerCompressionHeapWarningCallback(Isolate* isolate,
+                                                        GCType type,
+                                                        GCCallbackFlags flags,
+                                                        void* data) {
   Environment* env = static_cast<Environment*>(data);
   if (env->pointer_compression_heap_warning_scheduled_) return;
 
-  v8::HeapStatistics stats;
+  HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
   const uint64_t used = stats.used_heap_size();
   if (used < env->pointer_compression_heap_likely_threshold_ &&
@@ -2622,8 +2677,8 @@ size_t Environment::HeapProfileNearHeapLimitCallback(
 
   Debug(env, DebugCategory::DIAGNOSTICS, "Writing %s...\n", *name);
 
-  std::ostringstream out;
-  if (!node::SerializeHeapProfile(env->isolate(), out)) {
+  std::string profile;
+  if (!node::SerializeHeapProfile(env->isolate(), profile)) {
     Debug(env,
           DebugCategory::DIAGNOSTICS,
           "No sampling heap profile active; uninstalling callback.\n");
@@ -2631,7 +2686,6 @@ size_t Environment::HeapProfileNearHeapLimitCallback(
     return new_limit;
   }
 
-  std::string profile = std::move(out).str();
   uv_buf_t buffer = uv_buf_init(profile.data(), profile.size());
   const int err = WriteFileSync(filename.c_str(), buffer);
   if (err != 0) {
@@ -2692,7 +2746,6 @@ void Environment::MemoryInfo(MemoryTracker* tracker) const {
   tracker->TrackField("timeout_info", timeout_info_);
   tracker->TrackField("tick_info", tick_info_);
   tracker->TrackField("principal_realm", principal_realm_);
-  tracker->TrackField("shadow_realms", shadow_realms_);
 
   // FIXME(joyeecheung): track other fields in Environment.
   // Currently MemoryTracker is unable to track these
@@ -2709,25 +2762,23 @@ void Environment::RunWeakRefCleanup() {
   isolate()->ClearKeptObjects();
 }
 
-v8::CpuProfilingResult Environment::StartCpuProfile(
+CpuProfilingResult Environment::StartCpuProfile(
     const CpuProfileOptions& options) {
   HandleScope handle_scope(isolate());
   if (!cpu_profiler_) {
-    cpu_profiler_ = v8::CpuProfiler::New(isolate());
+    cpu_profiler_ = CpuProfiler::New(isolate());
   }
-  v8::CpuProfilingOptions start_options(
-      v8::CpuProfilingMode::kLeafNodeLineNumbers,
-      options.max_samples,
-      options.sampling_interval_us);
-  v8::CpuProfilingResult result =
-      cpu_profiler_->Start(std::move(start_options));
-  if (result.status == v8::CpuProfilingStatus::kStarted) {
+  CpuProfilingOptions start_options(CpuProfilingMode::kLeafNodeLineNumbers,
+                                    options.max_samples,
+                                    options.sampling_interval_us);
+  CpuProfilingResult result = cpu_profiler_->Start(std::move(start_options));
+  if (result.status == CpuProfilingStatus::kStarted) {
     pending_profiles_.push_back(result.id);
   }
   return result;
 }
 
-v8::CpuProfile* Environment::StopCpuProfile(v8::ProfilerId profile_id) {
+CpuProfile* Environment::StopCpuProfile(ProfilerId profile_id) {
   if (!cpu_profiler_) {
     return nullptr;
   }
@@ -2736,7 +2787,7 @@ v8::CpuProfile* Environment::StopCpuProfile(v8::ProfilerId profile_id) {
   if (it == pending_profiles_.end()) {
     return nullptr;
   }
-  v8::CpuProfile* profile = cpu_profiler_->Stop(*it);
+  CpuProfile* profile = cpu_profiler_->Stop(*it);
   pending_profiles_.erase(it);
   return profile;
 }

@@ -353,7 +353,10 @@ An object which contains arrays of sockets currently awaiting use by
 the agent when `keepAlive` is enabled. Do not modify.
 
 Sockets in the `freeSockets` list will be automatically destroyed and
-removed from the array on `'timeout'`.
+removed from the array on `'timeout'`. When a request would reuse a free
+socket whose timeout has passed, for example because the event loop was blocked
+and `'timeout'` could not be emitted in time, the agent destroys that socket
+instead.
 
 ### `agent.getName([options])`
 
@@ -2096,6 +2099,63 @@ emitted when the last segment of the response headers and body have been
 handed off to the operating system for transmission over the network. It
 does not imply that the client has received anything yet.
 
+### Event: `'sendingHeaders'`
+
+<!-- YAML
+added: REPLACEME
+-->
+
+Emitted synchronously, exactly once, immediately before the status line and
+response headers are serialized and sent to the client. The listener is called
+with `this` bound to the response.
+
+This is the moment at which the response is about to become committed: when the
+event fires, [`response.headersSent`][] is still `false`, so a listener may make
+final changes to the outgoing message. From inside the listener it is valid to:
+
+* read headers with [`response.getHeader()`][] / [`response.getHeaders()`][];
+* add, replace, or remove headers with [`response.setHeader()`][],
+  [`outgoingMessage.appendHeader()`][], and [`response.removeHeader()`][];
+* change [`response.statusCode`][] and [`response.statusMessage`][].
+
+The event is emitted regardless of how the headers are flushed: an explicit call
+to [`response.writeHead()`][], implicit headers triggered by the first
+[`response.write()`][] or [`response.end()`][], or [`response.flushHeaders()`][].
+Because it is a single emission point, multiple independent listeners (for
+example logging, session, and content-negotiation middleware) can each register
+without coordinating with one another. Listeners run in registration order.
+
+The listener runs synchronously and must not be an `async` function: work
+deferred past an `await` runs after the headers are already sent, so only
+changes made synchronously take effect.
+
+```js
+const server = http.createServer((req, res) => {
+  const startTime = Date.now();
+
+  res.on('sendingHeaders', function() {
+    // Set a header at the last possible moment, based on final state.
+    this.setHeader('X-Response-Time', `${Date.now() - startTime}ms`);
+    if (!this.getHeader('Content-Type')) {
+      this.setHeader('Content-Type', 'text/plain');
+    }
+  });
+
+  res.end('hello');
+});
+```
+
+A header passed inline to `response.writeHead()` is visible to the listener and
+can be modified there, including the array form:
+
+```js
+res.on('sendingHeaders', function() {
+  // 'X-Inline' was passed to writeHead() below; it can still be removed here.
+  this.removeHeader('X-Inline');
+});
+res.writeHead(200, ['X-Inline', 'value', 'Content-Type', 'text/plain']);
+```
+
 ### `response.addTrailers(headers)`
 
 <!-- YAML
@@ -2574,11 +2634,14 @@ Returns `true` if the entire data was flushed successfully to the kernel
 buffer. Returns `false` if all or part of the data was queued in user memory.
 `'drain'` will be emitted when the buffer is free again.
 
-### `response.writeContinue()`
+### `response.writeContinue([callback])`
 
 <!-- YAML
 added: v0.3.0
 -->
+
+* `callback` {Function} Optional, called once the message has been written
+  to the socket.
 
 Sends an HTTP/1.1 100 Continue message to the client, indicating that
 the request body should be sent. See the [`'checkContinue'`][] event on
@@ -2710,7 +2773,7 @@ been transmitted are equal or not.
 Attempting to set a header field name or value that contains invalid characters
 will result in a [`TypeError`][] being thrown.
 
-### `response.writeInformation(statusCode[, headers][, callback])`
+### `response.writeInformation(statusCode[, headers[, callback]])`
 
 <!-- YAML
 added:
@@ -2741,14 +2804,18 @@ event on `http.ClientRequest`.
 response.writeInformation(110, { 'X-Progress': '50%' });
 ```
 
-### `response.writeProcessing()`
+### `response.writeProcessing([callback])`
 
 <!-- YAML
 added: v10.0.0
 -->
 
+* `callback` {Function} Optional, called once the message has been written
+  to the socket.
+
 Sends an HTTP/1.1 102 Processing message to the client, indicating that
-the request body should be sent.
+the request has been received and is still being processed. This is
+equivalent to `response.writeInformation(102, null, callback)`.
 
 ## Class: `http.IncomingMessage`
 
@@ -3767,15 +3834,18 @@ changes:
     `readableHighWaterMark` and `writableHighWaterMark`. This affects
     `highWaterMark` property of both `IncomingMessage` and `ServerResponse`.
     **Default:** See [`stream.getDefaultHighWaterMark()`][].
-  * `httpValidation` {string} Controls HTTP header value validation strictness
-    for incoming requests. Accepted values are:
-    * `'strict'`: Strictest validation; rejects any non-ASCII or control
-      characters in header values.
-    * `'relaxed'`: Allows a limited set of non-ASCII characters in header
-      values, aligning with the
-      [Fetch specification](https://fetch.spec.whatwg.org/).
-    * `'insecure'`: Disables all header value validation (equivalent to
-      `insecureHTTPParser: true`).
+  * `httpValidation` {string} Controls how strictly HTTP header values are
+    validated, both in incoming requests and in outgoing responses. Accepted
+    values are:
+    * `'strict'`: Rejects control characters other than horizontal tab, and
+      characters outside the `latin1` range.
+    * `'relaxed'`: Also allows control characters other than NUL, CR, and LF,
+      aligning with the [Fetch specification](https://fetch.spec.whatwg.org/).
+    * `'insecure'`: Equivalent to `insecureHTTPParser: true`. Incoming
+      requests are parsed with all [`--insecure-http-parser`][] leniency
+      flags, which disables their header value validation. Outgoing header
+      values are validated as in `'relaxed'` mode, so NUL, CR, and LF are
+      still rejected.
       Cannot be used together with `insecureHTTPParser`. **Default:** `'strict'`.
   * `insecureHTTPParser` {boolean} If set to `true`, it will use an HTTP parser
     with leniency flags enabled. Using the insecure parser should be avoided.
@@ -4097,15 +4167,18 @@ changes:
     request to. **Default:** `'localhost'`.
   * `hostname` {string} Alias for `host`. To support [`url.parse()`][],
     `hostname` will be used if both `host` and `hostname` are specified.
-  * `httpValidation` {string} Controls HTTP header value validation strictness
-    for outgoing requests. Accepted values are:
-    * `'strict'`: Strictest validation; rejects any non-ASCII or control
-      characters in header values.
-    * `'relaxed'`: Allows a limited set of non-ASCII characters in header
-      values, aligning with the
-      [Fetch specification](https://fetch.spec.whatwg.org/).
-    * `'insecure'`: Disables all header value validation (equivalent to
-      `insecureHTTPParser: true`).
+  * `httpValidation` {string} Controls how strictly HTTP header values are
+    validated, both in outgoing requests and in incoming responses. Accepted
+    values are:
+    * `'strict'`: Rejects control characters other than horizontal tab, and
+      characters outside the `latin1` range.
+    * `'relaxed'`: Also allows control characters other than NUL, CR, and LF,
+      aligning with the [Fetch specification](https://fetch.spec.whatwg.org/).
+    * `'insecure'`: Equivalent to `insecureHTTPParser: true`. Incoming
+      responses are parsed with all [`--insecure-http-parser`][] leniency
+      flags, which disables their header value validation. Outgoing header
+      values are validated as in `'relaxed'` mode, so NUL, CR, and LF are
+      still rejected.
       Cannot be used together with `insecureHTTPParser`. **Default:** `'strict'`.
   * `insecureHTTPParser` {boolean} If set to `true`, it will use an HTTP parser
     with leniency flags enabled. Using the insecure parser should be avoided.
@@ -4984,6 +5057,7 @@ const agent2 = new http.Agent({ proxyEnv: process.env });
 [`net.Socket`]: net.md#class-netsocket
 [`net.createConnection()`]: net.md#netcreateconnectionoptions-connectlistener
 [`new URL()`]: url.md#new-urlinput-base
+[`outgoingMessage.appendHeader()`]: #outgoingmessageappendheadername-value
 [`outgoingMessage.setHeader(name, value)`]: #outgoingmessagesetheadername-value
 [`outgoingMessage.setHeaders()`]: #outgoingmessagesetheadersheaders
 [`outgoingMessage.socket`]: #outgoingmessagesocket
@@ -5001,18 +5075,24 @@ const agent2 = new http.Agent({ proxyEnv: process.env });
 [`request.writableFinished`]: #requestwritablefinished
 [`request.write(data, encoding)`]: #requestwritechunk-encoding-callback
 [`response.end()`]: #responseenddata-encoding-callback
+[`response.flushHeaders()`]: #responseflushheaders
 [`response.getHeader()`]: #responsegetheadername
+[`response.getHeaders()`]: #responsegetheaders
+[`response.headersSent`]: #responseheaderssent
+[`response.removeHeader()`]: #responseremoveheadername
 [`response.setHeader()`]: #responsesetheadername-value
 [`response.socket`]: #responsesocket
+[`response.statusCode`]: #responsestatuscode
+[`response.statusMessage`]: #responsestatusmessage
 [`response.strictContentLength`]: #responsestrictcontentlength
 [`response.writableEnded`]: #responsewritableended
 [`response.writableFinished`]: #responsewritablefinished
 [`response.write()`]: #responsewritechunk-encoding-callback
 [`response.write(data, encoding)`]: #responsewritechunk-encoding-callback
-[`response.writeContinue()`]: #responsewritecontinue
+[`response.writeContinue()`]: #responsewritecontinuecallback
 [`response.writeEarlyHints()`]: #responsewriteearlyhintshints-callback
 [`response.writeHead()`]: #responsewriteheadstatuscode-statusmessage-headers
-[`response.writeProcessing()`]: #responsewriteprocessing
+[`response.writeProcessing()`]: #responsewriteprocessingcallback
 [`server.close()`]: #serverclosecallback
 [`server.headersTimeout`]: #serverheaderstimeout
 [`server.keepAliveTimeoutBuffer`]: #serverkeepalivetimeoutbuffer

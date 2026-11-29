@@ -1528,6 +1528,13 @@ file in chunks.
 The number of file system events queued without being handled exceeded the size specified in
 `maxQueue` in `fs.watch()`.
 
+<a id="ERR_HEAP_PROFILE_NOT_STARTED"></a>
+
+### `ERR_HEAP_PROFILE_NOT_STARTED`
+
+An operation was attempted on a heap profile that has not been started or has
+already been stopped or disposed.
+
 <a id="ERR_HTTP2_ALTSVC_INVALID_ORIGIN"></a>
 
 ### `ERR_HTTP2_ALTSVC_INVALID_ORIGIN`
@@ -1756,6 +1763,14 @@ provided.
 ### `ERR_HTTP2_SESSION_ERROR`
 
 The `Http2Session` closed with a non-zero error code.
+
+<a id="ERR_HTTP2_SESSION_MEMORY_EXCEEDED"></a>
+
+### `ERR_HTTP2_SESSION_MEMORY_EXCEEDED`
+
+A request was rejected before being sent because the `Http2Session` was using
+more memory than its `maxSessionMemory` setting allows. Nothing was sent to the
+peer, so the request can be retried. The session remains usable.
 
 <a id="ERR_HTTP2_SETTINGS_CANCEL"></a>
 
@@ -2539,6 +2554,17 @@ OpenSSL crypto support.
 
 An attempt was made to use features that require [ICU][], but Node.js was not
 compiled with ICU support.
+
+<a id="ERR_NO_SQLITE"></a>
+
+### `ERR_NO_SQLITE`
+
+<!-- YAML
+added: v27.0.0-alpha.0.2.0
+-->
+
+An attempt was made to use [`node:sqlite`][], but Node.js was not compiled with
+SQLite support.
 
 <a id="ERR_NO_TEMPORAL"></a>
 
@@ -3358,8 +3384,8 @@ disabled.
 
 ### `ERR_TLS_RENEGOTIATION_UNSUPPORTED`
 
-An attempt was made to renegotiate TLS, but the TLS implementation does not
-support caller-initiated renegotiation.
+An attempt was made to renegotiate TLS, or to allow renegotiation on a server,
+but the TLS implementation does not support it.
 
 <a id="ERR_TLS_REQUIRED_SERVER_NAME"></a>
 
@@ -4864,6 +4890,7 @@ An error occurred trying to allocate memory. This should never happen.
 [`new URL(input)`]: url.md#new-urlinput-base
 [`new URLPattern(input)`]: url.md#new-urlpatternstring-baseurl-options
 [`new URLSearchParams(iterable)`]: url.md#new-urlsearchparamsiterable
+[`node:sqlite`]: sqlite.md
 [`package.json`]: packages.md#nodejs-packagejson-field-definitions
 [`postMessage()`]: worker_threads.md#portpostmessagevalue-transferlist
 [`postMessageToThread()`]: worker_threads.md#worker_threadspostmessagetothreadthreadid-value-transferlist-timeout

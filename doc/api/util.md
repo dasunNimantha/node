@@ -1849,14 +1849,14 @@ inspect.defaultOptions.maxArrayLength = null;
 console.log(arr); // logs the full array
 ```
 
-## `util.isDeepStrictEqual(val1, val2[, options])`
+## `util.isDeepStrictEqual(val1, val2[, skipPrototype])`
 
 <!-- YAML
 added: v9.0.0
 changes:
   - version: v24.9.0
     pr-url: https://github.com/nodejs/node/pull/59762
-    description: Added `options` parameter to allow skipping prototype comparison.
+    description: Added `skipPrototype` parameter to allow skipping prototype comparison.
 -->
 
 * `val1` {any}
@@ -2928,7 +2928,7 @@ The full list of formats can be found in [modifiers][].
 
 <!-- YAML
 added: v8.3.0
-deprecated: REPLACEME
+deprecated: v27.0.0-alpha.0.2.0
 changes:
   - version: v11.0.0
     pr-url: https://github.com/nodejs/node/pull/22281
@@ -2941,7 +2941,7 @@ Deprecated alias for global [`TextDecoder`][].
 
 <!-- YAML
 added: v8.3.0
-deprecated: REPLACEME
+deprecated: v27.0.0-alpha.0.2.0
 changes:
   - version: v11.0.0
     pr-url: https://github.com/nodejs/node/pull/22281

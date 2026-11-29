@@ -1799,89 +1799,15 @@ If `privateKey` is not valid for the curve specified when the `ECDH` object was
 created, an error is thrown. Upon setting the private key, the associated
 public point (key) is also generated and set in the `ECDH` object.
 
-### `ecdh.setPublicKey(publicKey[, encoding])`
-
-<!-- YAML
-added: v0.11.14
-deprecated: v5.2.0
--->
-
-> Stability: 0 - Deprecated
-
-* `publicKey` {string|ArrayBuffer|Buffer|TypedArray|DataView}
-* `encoding` {string} The [encoding][] of the `publicKey` string.
-
-Sets the EC Diffie-Hellman public key.
-If `encoding` is provided `publicKey` is expected to
-be a string; otherwise a [`Buffer`][], `TypedArray`, or `DataView` is expected.
-
-There is not normally a reason to call this method because `ECDH`
-only requires a private key and the other party's public key to compute the
-shared secret. Typically either [`ecdh.generateKeys()`][] or
-[`ecdh.setPrivateKey()`][] will be called. The [`ecdh.setPrivateKey()`][] method
-attempts to generate the public point/key associated with the private key being
-set.
-
-Example (obtaining a shared secret):
-
-```mjs
-const {
-  createECDH,
-  createHash,
-} = await import('node:crypto');
-
-const alice = createECDH('secp256k1');
-const bob = createECDH('secp256k1');
-
-// This is a shortcut way of specifying one of Alice's previous private
-// keys. It would be unwise to use such a predictable private key in a real
-// application.
-alice.setPrivateKey(
-  createHash('sha256').update('alice', 'utf8').digest(),
-);
-
-// Bob uses a newly generated cryptographically strong
-// pseudorandom key pair
-bob.generateKeys();
-
-const aliceSecret = alice.computeSecret(bob.getPublicKey(), null, 'hex');
-const bobSecret = bob.computeSecret(alice.getPublicKey(), null, 'hex');
-
-// aliceSecret and bobSecret should be the same shared secret value
-console.log(aliceSecret === bobSecret);
-```
-
-```cjs
-const {
-  createECDH,
-  createHash,
-} = require('node:crypto');
-
-const alice = createECDH('secp256k1');
-const bob = createECDH('secp256k1');
-
-// This is a shortcut way of specifying one of Alice's previous private
-// keys. It would be unwise to use such a predictable private key in a real
-// application.
-alice.setPrivateKey(
-  createHash('sha256').update('alice', 'utf8').digest(),
-);
-
-// Bob uses a newly generated cryptographically strong
-// pseudorandom key pair
-bob.generateKeys();
-
-const aliceSecret = alice.computeSecret(bob.getPublicKey(), null, 'hex');
-const bobSecret = bob.computeSecret(alice.getPublicKey(), null, 'hex');
-
-// aliceSecret and bobSecret should be the same shared secret value
-console.log(aliceSecret === bobSecret);
-```
-
 ## Class: `Hash`
 
 <!-- YAML
 added: v0.1.92
+changes:
+  - version: REPLACEME
+    pr-url: https://github.com/nodejs/node/pull/67490
+    description: Calling the `Hash` constructor directly now throws an
+                 `ERR_ILLEGAL_CONSTRUCTOR` error.
 -->
 
 * Extends: {stream.Transform}
@@ -2096,6 +2022,11 @@ This can be called many times with new data as it is streamed.
 
 <!-- YAML
 added: v0.1.94
+changes:
+  - version: REPLACEME
+    pr-url: https://github.com/nodejs/node/pull/67490
+    description: Calling the `Hmac` constructor directly now throws an
+                 `ERR_ILLEGAL_CONSTRUCTOR` error.
 -->
 
 * Extends: {stream.Transform}
@@ -4248,34 +4179,24 @@ changes:
 
 * `algorithm` {string}
 * `options` {Object} [`stream.transform` options][]
-  * `customization` {string|ArrayBuffer|Buffer|TypedArray|DataView} For cSHAKE
-    hash functions, specifies the customization byte string. **Default:** an
-    empty byte string.
-  * `functionName` {string|ArrayBuffer|Buffer|TypedArray|DataView} For cSHAKE
-    hash functions, specifies the NIST function-name byte string. **Default:**
-    an empty byte string.
-  * `outputLength` {number} For XOF hash functions, specifies the desired
-    output length in bytes.
+  * `customization` {string|ArrayBuffer|Buffer|TypedArray|DataView} The
+    customization byte string for digests that support it, such as cSHAKE.
+  * `functionName` {string|ArrayBuffer|Buffer|TypedArray|DataView} The NIST
+    function-name byte string for digests that support it, such as cSHAKE.
+  * `outputLength` {number} For a fixed-length digest, an explicit value must
+    match the digest size in bytes.
 * Returns: {Hash}
 
 Creates and returns a `Hash` object that can be used to generate hash digests
-using the given `algorithm`. Optional `options` argument controls stream
+using the given `algorithm`. The optional `options` argument controls stream
 behavior. For XOF hash functions such as `'shake256'`, the `outputLength` option
 specifies the desired output length in bytes. It is required for XOF hash
 functions without a default output length.
 
-The `functionName` and `customization` options apply only to cSHAKE-128 and
-cSHAKE-256. They are supported only when Node.js is built with OpenSSL 4.0 or
-later and the selected provider supports the corresponding digest parameters.
-Strings are encoded as UTF-8, and neither strings nor byte values may contain
-NUL bytes. Both options default to an empty byte string. For OpenSSL's built-in
-providers, `functionName` is case-sensitive and must be `''`, `'TupleHash'`,
-`'ParallelHash'`, or `'KMAC'`. Other providers can impose different
-restrictions. With both options empty, cSHAKE produces the same output as the
-corresponding SHAKE function for the same output length. `cshake-128` and
-`cshake-256` default to output lengths of 32 and 64 bytes, respectively.
+The selected digest determines which options are supported in addition to the
+standard [`stream.transform` options][].
 
-When the data is small (< 5MB) and readily available, [`crypto.hash()`][] is usually faster.
+For readily available data up to 5 MB, [`crypto.hash()`][] can be faster.
 
 The available algorithms depend on the version and configuration of OpenSSL on
 the platform. Examples are `'sha256'` and `'sha512'`. Use
@@ -4454,15 +4375,13 @@ added:
     byte string for MACs that support it, such as KMAC.
   * `salt` {ArrayBuffer|Buffer|TypedArray|DataView} A salt byte string for MACs
     that support it, such as BLAKE2 MACs.
-  * `outputLength` {number} The requested provider output size in bytes. Must be
-    an unsigned 32-bit integer. Provider-specific restrictions also apply.
+  * `outputLength` {number} The requested MAC output size in bytes. Must be
+    an unsigned 32-bit integer. Algorithm-specific restrictions also apply.
 * Returns: {Mac}
 
-`algorithm` must be a non-empty provider MAC name. The MAC-specific properties
-listed above are extensions to the standard [`stream.transform` options][] and
-are passed only when the selected provider implementation advertises the
-corresponding parameter with the expected type. A supplied MAC-specific option
-that the selected implementation does not support causes an error.
+`algorithm` must be a non-empty MAC name. Use [`crypto.getMacs()`][] to list
+available algorithms. The selected MAC determines which options it accepts.
+Supplying an unsupported MAC-specific option causes an error.
 
 The following table summarizes the MAC-specific options accepted by MAC
 implementations in OpenSSL's built-in providers. The `key` argument is required
@@ -4479,20 +4398,13 @@ for every MAC. The table lists only MAC-specific options; standard
 | Poly1305   | None                                    | None                                    | Each key must be used for only one message.                            |
 | SipHash    | None                                    | `outputLength`                          |                                                                        |
 
-`outputLength` configures the output size of the provider MAC. It is never
-implemented by computing a longer tag and truncating it. A value of `0` is
-passed to the provider and is accepted only when that provider can initialize
-and finalize the MAC with a zero-byte output. When `outputLength` is omitted,
-the provider's default output size is used and must be nonzero.
+`outputLength` configures the size of the tag computed by the MAC. KMAC, for
+example, incorporates the requested length into the tag computation. A value
+of `0` is accepted only for MACs that support an empty tag. When omitted, the
+default output size is used and must be nonzero.
 
 The `key` must contain bytes or be a [`KeyObject`][] of type `secret`. Key
-length and other key requirements are determined by the selected provider
-implementation.
-
-Available algorithms and their accepted parameters depend on the OpenSSL
-version, loaded providers, and active default property query. Use
-[`crypto.getMacs()`][] to list fetchable MAC names. A listed name can still
-require options or a key with provider-specific properties.
+length and other key requirements depend on the selected MAC algorithm.
 
 ### `crypto.createPrivateKey(key)`
 
@@ -5316,7 +5228,7 @@ the process unresponsive.
 added: v27.0.0-alpha.0.1.0
 -->
 
-> Stability: 1.2 - Release candidate
+> Stability: 1.1 - Active development
 
 * `options` {Object}
   * `csr` {string|ArrayBuffer|Buffer|TypedArray|DataView} A PEM string, or a
@@ -5434,7 +5346,8 @@ OID or one of `commonName`/`CN`,
 `countryName`/`C`, `localityName`/`L`, `stateOrProvinceName`/`ST`,
 `organizationName`/`O`, `organizationalUnitName`/`OU`, `serialNumber`,
 `streetAddress`, `postalCode`, `domainComponent`/`DC`, `userId`/`UID`,
-`emailAddress`/`E`, `title`, `surname`/`SN`, or `givenName`/`GN`.
+`emailAddress`/`E`, `title`, `surname`/`SN`, or `givenName`/`GN`. `value` must
+not contain NUL characters.
 
 ```js
 const subject = [
@@ -5505,13 +5418,14 @@ const extensions = [
   ASCII strings without NUL and are not otherwise validated.
 * Subject Key Identifier: `type: 'subjectKeyIdentifier'` and `value: 'auto'` or
   `value` {ArrayBuffer|TypedArray|Buffer|DataView}. A binary value contains the
-  key identifier bytes, not DER. `'auto'` uses [RFC 7093][] method 1: the
-  leftmost 160 bits of the SHA-256 digest of the `subjectPublicKey` BIT STRING
-  contents. This typed form is always noncritical.
+  nonempty key identifier bytes, not DER. `'auto'` uses [RFC 7093][] method 1:
+  the leftmost 160 bits of the SHA-256 digest of the `subjectPublicKey` BIT
+  STRING contents. This typed form is always noncritical.
 * Authority Key Identifier: `type: 'authorityKeyIdentifier'` and
   `value: 'auto'` or `value`
-  {ArrayBuffer|TypedArray|Buffer|DataView}. A binary value contains the key
-  identifier bytes and populates only the extension's `keyIdentifier` field.
+  {ArrayBuffer|TypedArray|Buffer|DataView}. A binary value contains the
+  nonempty key identifier bytes and populates only the extension's
+  `keyIdentifier` field.
   When `options.issuer` is supplied, `'auto'` asks the configured crypto backend
   to decode and copy its Subject Key Identifier. If the extension is absent,
   the identifier is instead derived from the issuer public key using
@@ -5559,7 +5473,7 @@ rejection of duplicate extension OIDs exposed by inspection.
 added: v27.0.0-alpha.0.1.0
 -->
 
-> Stability: 1.2 - Release candidate
+> Stability: 1.1 - Active development
 
 * `options` {Object} See [`crypto.generateX509Certificate()`][].
 * Returns: {X509Certificate}
@@ -5770,23 +5684,14 @@ added:
 > Stability: 1.2 - Release candidate
 
 * Returns: {string\[]} A fresh array containing the sorted, lowercase names
-  and aliases of fetchable MAC implementations.
+  and aliases of available MAC algorithms.
 
-Returns MAC names exposed by loaded OpenSSL providers that match the active
-default property query. Duplicate names and numeric OID aliases are omitted.
-On builds without OpenSSL `EVP_MAC` support, this function returns an empty
-array.
-
-The returned names describe implementations that OpenSSL can fetch. They do not
-guarantee that [`crypto.createMac()`][] can initialize the MAC without
-additional options. A provider can require additional parameters or a key with
-algorithm-specific properties, and it can expose parameters that this API does
-not support.
+A listed MAC can require additional options or a key of a specific length.
+See [`crypto.createMac()`][] for the options that apply to each MAC family.
 
 After a successful FIPS mode change made with [`crypto.setFips()`][], subsequent
 calls reflect the new mode, and newly created `Mac` objects use it. Existing
-`Mac` objects continue using the provider implementation selected when they
-were created.
+`Mac` objects continue using the implementation selected when they were created.
 
 ```mjs
 const { getMacs } = await import('node:crypto');
@@ -5836,46 +5741,32 @@ changes:
     description: The `outputLength` option was added for XOF hash functions.
 -->
 
-* `algorithm` {string|undefined}
+* `algorithm` {string}
 * `data` {string|Buffer|TypedArray|DataView} When `data` is a
   string, it will be encoded as UTF-8 before being hashed. If a different
   input encoding is desired for a string input, user could encode the string
   into a `TypedArray` using either `TextEncoder` or `Buffer.from()` and passing
   the encoded `TypedArray` into this API instead.
 * `options` {Object|string}
-  * `customization` {string|ArrayBuffer|Buffer|TypedArray|DataView} For cSHAKE
-    hash functions, specifies the customization byte string. **Default:** an
-    empty byte string.
-  * `functionName` {string|ArrayBuffer|Buffer|TypedArray|DataView} For cSHAKE
-    hash functions, specifies the NIST function-name byte string. **Default:**
-    an empty byte string.
+  * `customization` {string|ArrayBuffer|Buffer|TypedArray|DataView} The
+    customization byte string for digests that support it, such as cSHAKE.
+  * `functionName` {string|ArrayBuffer|Buffer|TypedArray|DataView} The NIST
+    function-name byte string for digests that support it, such as cSHAKE.
   * `outputEncoding` {string} [Encoding][encoding] used to encode the
     returned digest. **Default:** `'hex'`.
-  * `outputLength` {number} For XOF hash functions such as 'shake256',
-    specifies the desired output length in bytes. This option is required for
-    XOF hash functions without a default output length.
+  * `outputLength` {number} The requested digest length in bytes. Required for
+    XOF hash functions without a default output length, such as SHAKE. For a
+    fixed-length digest, an explicit value must match the digest size.
 * Returns: {string|Buffer}
 
 A utility for creating one-shot hash digests of data. It can be faster than
-the object-based `crypto.createHash()` when hashing a smaller amount of data
-(<= 5MB) that's readily available. If the data can be big or if it is streamed,
-it's still recommended to use `crypto.createHash()` instead.
+[`crypto.createHash()`][] for readily available data up to 5 MB. Use
+[`crypto.createHash()`][] for large inputs or streamed data.
 
 The available algorithms depend on the version and configuration of OpenSSL on
 the platform. Examples are `'sha256'` and `'sha512'`. Use
 [`crypto.getHashes()`][] to obtain the list of hash algorithms available to the
 Node.js process.
-
-The `functionName` and `customization` options apply only to cSHAKE-128 and
-cSHAKE-256. They are supported only when Node.js is built with OpenSSL 4.0 or
-later and the selected provider supports the corresponding digest parameters.
-Strings are encoded as UTF-8, and neither strings nor byte values may contain
-NUL bytes. Both options default to an empty byte string. For OpenSSL's built-in
-providers, `functionName` is case-sensitive and must be `''`, `'TupleHash'`,
-`'ParallelHash'`, or `'KMAC'`. Other providers can impose different
-restrictions. With both options empty, cSHAKE produces the same output as the
-corresponding SHAKE function for the same output length. `cshake-128` and
-`cshake-256` default to output lengths of 32 and 64 bytes, respectively.
 
 If `options` is a string, then it specifies the `outputEncoding`.
 
@@ -7203,8 +7094,8 @@ Calculates and returns the signature for `data` using the given private key and
 algorithm. If `algorithm` is `null` or `undefined`, then the algorithm is
 dependent upon the key type.
 
-`algorithm` is required to be `null` or `undefined` for Ed25519, Ed448, and
-ML-DSA.
+`algorithm` is required to be `null` or `undefined` for Ed25519, Ed448, ML-DSA,
+and SLH-DSA.
 
 [`crypto.getHashes()`][] lists algorithms available to the hashing APIs, but
 the key type and signature scheme determine whether a listed digest can be
@@ -7232,10 +7123,11 @@ passed:
   `crypto.constants.RSA_PSS_SALTLEN_DIGEST` sets the salt length to the digest
   size, `crypto.constants.RSA_PSS_SALTLEN_MAX_SIGN` (default) sets it to the
   maximum permissible value.
-* `context` {ArrayBuffer|Buffer|TypedArray|DataView} For Ed25519[^openssl32]
-  (using Ed25519ctx from [RFC 8032][]), Ed448, ML-DSA, and SLH-DSA,
-  this option specifies the optional context to differentiate signatures
-  generated for different purposes with the same key.
+* `context` {Buffer|TypedArray|DataView} An optional byte string of up to 255
+  bytes for Ed25519[^openssl32], Ed448, ML-DSA, and SLH-DSA. It separates
+  signatures generated for different purposes with the same key. An empty
+  context is equivalent to omitting the option. For Ed25519, a non-empty
+  context selects Ed25519ctx from [RFC 8032][].
 
 If the `callback` function is provided this function uses libuv's threadpool.
 
@@ -7349,8 +7241,8 @@ Verifies the given signature for `data` using the given key and algorithm. If
 `algorithm` is `null` or `undefined`, then the algorithm is dependent upon the
 key type.
 
-`algorithm` is required to be `null` or `undefined` for Ed25519, Ed448, and
-ML-DSA.
+`algorithm` is required to be `null` or `undefined` for Ed25519, Ed448, ML-DSA,
+and SLH-DSA.
 
 [`crypto.getHashes()`][] lists algorithms available to the hashing APIs, but
 the key type and signature scheme determine whether a listed digest can be
@@ -7378,10 +7270,11 @@ passed:
   `crypto.constants.RSA_PSS_SALTLEN_DIGEST` sets the salt length to the digest
   size, `crypto.constants.RSA_PSS_SALTLEN_MAX_SIGN` (default) sets it to the
   maximum permissible value.
-* `context` {ArrayBuffer|Buffer|TypedArray|DataView} For Ed25519[^openssl32]
-  (using Ed25519ctx from [RFC 8032][]), Ed448, ML-DSA, and SLH-DSA,
-  this option specifies the optional context to differentiate signatures
-  generated for different purposes with the same key.
+* `context` {Buffer|TypedArray|DataView} An optional byte string of up to 255
+  bytes for Ed25519[^openssl32], Ed448, ML-DSA, and SLH-DSA. Use the same
+  context that was used to sign the data. An empty context is equivalent to
+  omitting the option. For Ed25519, a non-empty context selects Ed25519ctx
+  from [RFC 8032][].
 
 The `signature` argument is the previously calculated signature for the `data`.
 
@@ -8137,8 +8030,6 @@ See the [list of SSL OP Flags][] for details.
 [`diffieHellman.generateKeys()`]: #diffiehellmangeneratekeysencoding
 [`diffieHellman.setPrivateKey()`]: #diffiehellmansetprivatekeyprivatekey-encoding
 [`diffieHellman.setPublicKey()`]: #diffiehellmansetpublickeypublickey-encoding
-[`ecdh.generateKeys()`]: #ecdhgeneratekeysencoding-format
-[`ecdh.setPrivateKey()`]: #ecdhsetprivatekeyprivatekey-encoding
 [`hash.digest()`]: #hashdigestencoding
 [`hash.update()`]: #hashupdatedata-inputencoding
 [`hmac.digest()`]: #hmacdigestencoding

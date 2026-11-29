@@ -20,6 +20,7 @@ namespace node {
 
 using v8::Array;
 using v8::ArrayBuffer;
+using v8::ArrayBufferBase;
 using v8::ArrayBufferView;
 using v8::BackingStore;
 using v8::BackingStoreInitializationMode;
@@ -50,6 +51,7 @@ namespace quic {
   V(WRITE_ENDED, write_ended, uint8_t)                                         \
   V(RESET, reset, uint8_t)                                                     \
   V(RESET_CODE, reset_code, uint64_t)                                          \
+  V(RESET_CODE_IS_ERROR, reset_code_is_error, uint8_t)                         \
   V(HAS_OUTBOUND, has_outbound, uint8_t)                                       \
   V(HAS_READER, has_reader, uint8_t)                                           \
   /* Set when the stream has a block event handler */                          \
@@ -277,7 +279,10 @@ namespace {
 // QUIC API.
 // Returns nullptr on zero length or allocation failure.
 std::unique_ptr<DataQueue::Entry> CreateEntryFromBuffer(
-    Environment* env, Local<ArrayBuffer> buffer, size_t offset, size_t length) {
+    Environment* env,
+    Local<ArrayBufferBase> buffer,
+    size_t offset,
+    size_t length) {
   if (length == 0) return nullptr;
   JS_TRY_ALLOCATE_BACKING_OR_RETURN(env, copy, length, nullptr);
   memcpy(copy->Data(),
@@ -328,7 +333,8 @@ Maybe<std::shared_ptr<DataQueue>> Stream::GetDataQueueFromSource(
     auto offset = view->ByteOffset();
     auto length = view->ByteLength();
     if (length > 0) {
-      auto entry = CreateEntryFromBuffer(env, view->Buffer(), offset, length);
+      auto entry =
+          CreateEntryFromBuffer(env, view->GetBuffer(), offset, length);
       if (!entry) {
         return Nothing<std::shared_ptr<DataQueue>>();
       }
@@ -437,8 +443,12 @@ struct Stream::Impl {
     ASSIGN_OR_RETURN_UNWRAP(&stream, args.This());
     CHECK(args[0]->IsBigInt());
     error_code code = args[0].As<BigInt>()->Uint64Value();
+    const auto error = QuicError::ForApplication(code);
+    const bool is_error = !stream->session().IsNoError(error);
 
     stream->SendStopSending(code);
+
+    args.GetReturnValue().Set(is_error);
   }
 
   // Sends a reset stream to the peer to tell it we will not be sending any
@@ -1363,8 +1373,8 @@ void Stream::WriteStreamData(const FunctionCallbackInfo<Value>& args) {
     auto view = value.As<Uint8Array>();
     auto length = view->ByteLength();
     if (length == 0) return true;
-    auto entry =
-        CreateEntryFromBuffer(env, view->Buffer(), view->ByteOffset(), length);
+    auto entry = CreateEntryFromBuffer(
+        env, view->GetBuffer(), view->ByteOffset(), length);
     if (!entry) {
       return false;
     }
@@ -1740,8 +1750,8 @@ void Stream::ReceiveStopSending(QuicError error) {
 
 void Stream::ReceiveStreamReset(uint64_t final_size, QuicError error) {
   // Importantly, reset stream only impacts the inbound data flow. It has no
-  // impact on the outbound data flow. It is essentially a signal that the peer
-  // has abruptly terminated the writable end of their stream with an error.
+  // impact on the outbound data flow. It signals that the peer abruptly
+  // terminated the writable end of its stream with an application code.
   // Any data we have received up to this point remains in the queue waiting to
   // be read.
   Debug(this,
@@ -1749,6 +1759,7 @@ void Stream::ReceiveStreamReset(uint64_t final_size, QuicError error) {
         final_size,
         error);
   state()->reset_code = error.code();
+  state()->reset_code_is_error = !session().IsNoError(error);
   TruncateReadable(final_size);
   EmitReset(error);
 }
@@ -1862,7 +1873,7 @@ void Stream::EmitClose(const QuicError& error) {
   if (!env()->can_call_into_js()) return;
   CallbackScope<Stream> cb_scope(this);
   Local<Value> err;
-  if (!error.ToV8Value(env()).ToLocal(&err)) return;
+  if (!session().ToV8ErrorValue(error).ToLocal(&err)) return;
   MakeCallback(BindingData::Get(env()).stream_close_callback(), 1, &err);
 }
 

@@ -19,6 +19,7 @@ namespace node {
 
 using v8::Array;
 using v8::ArrayBuffer;
+using v8::ArrayBufferView;
 using v8::BackingStore;
 using v8::BackingStoreInitializationMode;
 using v8::ConstructorBehavior;
@@ -163,8 +164,8 @@ int StreamBase::ReadStopJS(const FunctionCallbackInfo<Value>& args) {
 int StreamBase::UseUserBuffer(const FunctionCallbackInfo<Value>& args) {
   CHECK(Buffer::HasInstance(args[0]));
 
-  uv_buf_t buf = uv_buf_init(Buffer::Data(args[0]), Buffer::Length(args[0]));
-  PushStreamListener(new CustomBufferJSListener(buf));
+  PushStreamListener(
+      new CustomBufferJSListener(args.This(), args[0].As<ArrayBufferView>()));
   return 0;
 }
 
@@ -344,6 +345,36 @@ int StreamBase::Writev(const FunctionCallbackInfo<Value>& args) {
   return FinishWrite(args, res, lazy_req);
 }
 
+// Prepares `send_handle_obj` to be sent over an IPC pipe. Sending a handle
+// requires a request object up front to reference it, so one is created if
+// `*req_wrap_obj` is empty. Returns 0 on success or an error code.
+static int PrepareSendHandle(Environment* env,
+                             Local<Object> send_handle_obj,
+                             Local<Object>* req_wrap_obj,
+                             uv_stream_t** send_handle) {
+  if (req_wrap_obj->IsEmpty()) {
+    if (!env->write_wrap_template()
+             ->InstanceTemplate()
+             ->NewInstance(env->context())
+             .ToLocal(req_wrap_obj)) {
+      return UV_EBUSY;
+    }
+    StreamReq::ResetObject(*req_wrap_obj);
+  }
+
+  HandleWrap* wrap;
+  ASSIGN_OR_RETURN_UNWRAP(&wrap, send_handle_obj, UV_EINVAL);
+  *send_handle = reinterpret_cast<uv_stream_t*>(wrap->GetHandle());
+  // Reference LibuvStreamWrap instance to prevent it from being garbage
+  // collected before `AfterWrite` is called.
+  if ((*req_wrap_obj)
+          ->Set(env->context(), env->handle_string(), send_handle_obj)
+          .IsNothing()) {
+    return -1;
+  }
+  return 0;
+}
+
 int StreamBase::WriteBuffer(const FunctionCallbackInfo<Value>& args) {
   CHECK(args[1]->IsUint8Array());
 
@@ -359,29 +390,9 @@ int StreamBase::WriteBuffer(const FunctionCallbackInfo<Value>& args) {
   uv_stream_t* send_handle = nullptr;
 
   if (args[2]->IsObject() && IsIPCPipe()) {
-    Local<Object> send_handle_obj = args[2].As<Object>();
-
-    if (lazy_req) {
-      // Sending a handle requires a request object up front to reference it.
-      if (!env->write_wrap_template()
-               ->InstanceTemplate()
-               ->NewInstance(env->context())
-               .ToLocal(&req_wrap_obj)) {
-        return UV_EBUSY;
-      }
-      StreamReq::ResetObject(req_wrap_obj);
-    }
-
-    HandleWrap* wrap;
-    ASSIGN_OR_RETURN_UNWRAP(&wrap, send_handle_obj, UV_EINVAL);
-    send_handle = reinterpret_cast<uv_stream_t*>(wrap->GetHandle());
-    // Reference LibuvStreamWrap instance to prevent it from being garbage
-    // collected before `AfterWrite` is called.
-    if (req_wrap_obj->Set(env->context(),
-                          env->handle_string(),
-                          send_handle_obj).IsNothing()) {
-      return -1;
-    }
+    const int err = PrepareSendHandle(
+        env, args[2].As<Object>(), &req_wrap_obj, &send_handle);
+    if (err != 0) return err;
   }
 
   StreamWriteResult res = Write(&buf, 1, send_handle, req_wrap_obj);
@@ -471,27 +482,9 @@ int StreamBase::WriteString(const FunctionCallbackInfo<Value>& args) {
   uv_stream_t* send_handle = nullptr;
 
   if (IsIPCPipe() && !send_handle_obj.IsEmpty()) {
-    if (lazy_req && req_wrap_obj.IsEmpty()) {
-      // Sending a handle requires a request object up front to reference it.
-      if (!env->write_wrap_template()
-               ->InstanceTemplate()
-               ->NewInstance(env->context())
-               .ToLocal(&req_wrap_obj)) {
-        return UV_EBUSY;
-      }
-      StreamReq::ResetObject(req_wrap_obj);
-    }
-
-    HandleWrap* wrap;
-    ASSIGN_OR_RETURN_UNWRAP(&wrap, send_handle_obj, UV_EINVAL);
-    send_handle = reinterpret_cast<uv_stream_t*>(wrap->GetHandle());
-    // Reference LibuvStreamWrap instance to prevent it from being garbage
-    // collected before `AfterWrite` is called.
-    if (req_wrap_obj->Set(env->context(),
-                          env->handle_string(),
-                          send_handle_obj).IsNothing()) {
-      return -1;
-    }
+    const int err =
+        PrepareSendHandle(env, send_handle_obj, &req_wrap_obj, &send_handle);
+    if (err != 0) return err;
   }
 
   StreamWriteResult res = Write(&buf, 1, send_handle, req_wrap_obj, try_write);
@@ -795,9 +788,47 @@ void EmitToJSStreamListener::OnStreamRead(ssize_t nread, const uv_buf_t& buf_) {
   stream->CallJSOnreadMethod(nread, ab, offset);
 }
 
+CustomBufferJSListener::CustomBufferJSListener(Local<Object> object,
+                                               Local<ArrayBufferView> view) {
+  SetBuffer(object, view);
+}
+
+void CustomBufferJSListener::SetBuffer(Local<Object> object,
+                                       Local<ArrayBufferView> view) {
+  // Keep the view's lifetime tied to the wrapper without a strong global root.
+  object->SetInternalField(StreamBase::kUserBufferField, view);
+  backing_store_ = view->GetBuffer()->GetBackingStore();
+}
 
 uv_buf_t CustomBufferJSListener::OnStreamAlloc(size_t suggested_size) {
-  return buffer_;
+  CHECK_NOT_NULL(stream_);
+  StreamBase* stream = static_cast<StreamBase*>(stream_);
+  Environment* env = stream->stream_env();
+  Isolate* isolate = env->isolate();
+  HandleScope handle_scope(isolate);
+
+  Local<ArrayBufferView> view =
+      stream->GetAsyncWrap()
+          ->object()
+          ->GetInternalField(StreamBase::kUserBufferField)
+          .As<Value>()
+          .As<ArrayBufferView>();
+  if (!backing_store_->IsImmutable()) {
+    // SetBuffer() materializes the backing store, so this cannot copy.
+    const auto contents = view->GetContents({});
+    // An attached empty backing store can also have a null data pointer.
+    if (contents.data() != nullptr || (backing_store_->MaxByteLength() == 0 &&
+                                       !view->GetBuffer()->WasDetached())) {
+      buffer_ = uv_buf_init(reinterpret_cast<char*>(contents.data()),
+                            contents.size());
+      return buffer_;
+    }
+  }
+
+  // Allocation must return a usable buffer. Report the invalid view when the
+  // read completes, without writing into the user's former backing store.
+  using_fallback_buffer_ = true;
+  return env->allocate_managed_buffer(suggested_size);
 }
 
 
@@ -808,6 +839,13 @@ void CustomBufferJSListener::OnStreamRead(ssize_t nread, const uv_buf_t& buf) {
   Environment* env = stream->stream_env();
   HandleScope handle_scope(env->isolate());
   Context::Scope context_scope(env->context());
+
+  if (using_fallback_buffer_) {
+    using_fallback_buffer_ = false;
+    env->recycle_managed_buffer(env->release_managed_buffer(buf));
+    stream->CallJSOnreadMethod(UV_EINVAL, Local<ArrayBuffer>());
+    return;
+  }
 
   // In the case that there's an error and buf is null, return immediately.
   // This can happen on unices when POLLHUP is received and UV_EOF is returned
@@ -825,8 +863,9 @@ void CustomBufferJSListener::OnStreamRead(ssize_t nread, const uv_buf_t& buf) {
                              StreamBase::SKIP_NREAD_CHECKS);
   Local<Value> next_buf_v;
   if (ret.ToLocal(&next_buf_v) && !next_buf_v->IsUndefined()) {
-    buffer_.base = Buffer::Data(next_buf_v);
-    buffer_.len = Buffer::Length(next_buf_v);
+    CHECK(Buffer::HasInstance(next_buf_v));
+    SetBuffer(stream->GetAsyncWrap()->object(),
+              next_buf_v.As<ArrayBufferView>());
   }
 }
 
